@@ -1,6 +1,14 @@
-opencv-python>=4.9.0
-ffmpeg-python>=0.2.0
-numpy>=1.26,<2
-tqdm
-Pillow>=10.0.0
-streamlit>=1.35.0
+# Core dependencies — exact versions pinned for reproducibility.
+# Run `pip install -r requirements.txt` after setup_sam3.sh installs torch.
+#
+# torch and torchvision are installed separately by setup_sam3.sh with the
+# correct CUDA wheel index (https://download.pytorch.org/whl/cu128) and must
+# not be added here to avoid pulling the wrong binary from PyPI.
+
+opencv-python==4.9.0.80
+ffmpeg-python==0.2.0
+numpy==1.26.4
+tqdm==4.67.0
+Pillow==10.3.0
+streamlit==1.37.0
+huggingface-hub==0.24.0

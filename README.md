@@ -1,213 +1,305 @@
-# 🎥 SAM 3 Video Censorship Pipeline
+# SAM 3 Video Censorship Pipeline
 
 <p align="center">
   <img src="https://img.shields.io/badge/Python-3.12%2B-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.12+">
-  <img src="https://img.shields.io/badge/PyTorch-2.7%2B-EE4C2C?style=for-the-badge&logo=pytorch&logoColor=white" alt="PyTorch 2.7+">
-  <img src="https://img.shields.io/badge/CUDA-12.8%2B-76B900?style=for-the-badge&logo=nvidia&logoColor=white" alt="CUDA Support">
-  <img src="https://img.shields.io/badge/License-SAM%20License-blue?style=for-the-badge" alt="License">
+  <img src="https://img.shields.io/badge/PyTorch-2.10%2B-EE4C2C?style=for-the-badge&logo=pytorch&logoColor=white" alt="PyTorch 2.10+">
+  <img src="https://img.shields.io/badge/CUDA-12.8%2B-76B900?style=for-the-badge&logo=nvidia&logoColor=white" alt="CUDA 12.8+">
+  <img src="https://img.shields.io/badge/Streamlit-1.37%2B-FF4B4B?style=for-the-badge&logo=streamlit&logoColor=white" alt="Streamlit">
+  <img src="https://img.shields.io/badge/License-MIT-blue?style=for-the-badge" alt="MIT License">
   <img src="https://img.shields.io/badge/PRs-Welcome-brightgreen?style=for-the-badge" alt="PRs Welcome">
-  <img src="https://img.shields.io/badge/Streamlit-1.35%2B-FF4B4B?style=for-the-badge&logo=streamlit&logoColor=white" alt="Streamlit">
 </p>
 
 <p align="center">
-  <strong>Procesamiento masivo de vídeo para privacidad automatizada</strong> utilizando el modelo de segmentación de vocabulario abierto de Meta (SAM 3) con arquitectura adaptativa a la memoria de la GPU.
-</p>
-
-<p align="center">
-  <em>Detecta, rastrea y censura automáticamente rostros, matrículas, logos y cualquier concepto descrito en texto — sin entrenamiento adicional.</em>
+  <strong>Automated video privacy protection</strong> powered by Meta SAM 3 — zero-shot
+  detection of faces, license plates, logos and any free-text concept, with a
+  VRAM-adaptive architecture that runs from a GTX 1650 to an A100 without
+  changing a single line of code.
 </p>
 
 ---
 
-## 🔥 Características Clave
+## Features
 
-| Icono | Capacidad | Descripción |
+| | Capability | Description |
 |:---:|---|---|
-| 🗣️ | **Open-Vocabulary Text Prompting** | Describe lo que quieres censurar con lenguaje natural: `"face"`, `"license plate"`, `"tattoo"`. SAM 3 entiende miles de conceptos sin entrenamiento previo. |
-| 🎬 | **Native Video Tracking** | Una sola prompt por frame inicial. SAM 3 propaga las máscaras frame a frame con su tracker nativo — sin re-evaluar texto en cada fotograma. |
-| 🎯 | **Zero-Shot Censorship** | No necesitas dataset de entrenamiento, bounding boxes ni anotaciones manuales. Escribe el concepto y el modelo lo encuentra. |
-| 🧠 | **VRAM-Adaptive Architecture** | Tres perfiles de ejecución que se adaptan dinámicamente al hardware: desde una GTX 1650 de 4 GB hasta una A100 de 80 GB sin modificar una línea de código. |
-| 🎨 | **3 Efectos de Censura** | Desenfoque Gaussiano, Pixelado y Caja Negra — aplicados con alpha blending suave sobre las máscaras detectadas. |
-| 🖥️ | **Dashboard Streamlit** | Interfaz web moderna con comparativa lado a lado, barra de progreso en tiempo real y descarga directa del vídeo censurado. |
-| 🔊 | **Audio Preservation** | El audio original se extrae, preserva y reinyecta sin re-codificación — calidad intacta. |
+| 🗣️ | **Open-Vocabulary Prompting** | Describe what to censor in plain language: `"face"`, `"license plate"`, `"tattoo"`. SAM 3 understands thousands of concepts with zero training. |
+| 🎬 | **Native Video Tracking** | One prompt on frame 0; SAM 3 propagates the mask through the entire video with its built-in tracker. |
+| 🎯 | **Zero-Shot Censorship** | No dataset, no bounding boxes, no manual annotations required. |
+| 🧠 | **VRAM-Adaptive Architecture** | Three hardware profiles auto-selected by VRAM detection; individually overridable. |
+| 🎨 | **3 Censorship Effects** | Gaussian blur, pixelation, and solid black box — all with alpha-blended soft edges. |
+| 🖥️ | **Streamlit Dashboard** | Side-by-side comparison, real-time progress bar, and one-click download. |
+| 🔊 | **Lossless Audio Preservation** | Audio is extracted with stream copy (no re-encoding) and remuxed into the final output. |
 
 ---
 
-## 🧠 Arquitectura y Adaptabilidad VRAM
+## Architecture — VRAM-Adaptive Hardware Profiles
 
-El pipeline implementa un sistema de **perfiles de hardware dinámicos** (`HardwareProfile`) que ajusta tres variables críticas según la capacidad de la GPU:
+The pipeline uses frozen `HardwareProfile` dataclasses to adjust three variables dynamically:
 
-1. **Precisión numérica** (`torch.float16` vs `torch.float32`) — reduce el consumo de memoria de activaciones hasta un 50%.
-2. **Resolución de entrada** — re-escala los frames vía FFmpeg antes de que entren al modelo, evitando OOM en GPUs de consumo.
-3. **Estrategia de garbage collection** — libera caché de CUDA de forma agresiva (cada frame) o conservadora (cada 30 frames / nunca) según el perfil.
+1. **Numerical precision** — `float16` vs `float32` (halves activation memory)
+2. **Input resolution** — FFmpeg downscale before model inference
+3. **GC strategy** — per-frame, every N frames, or disabled
 
-### Tabla de Perfiles de Hardware
-
-| Parámetro | 🟠 Gama Baja / Laptop | 🔵 Gama Media / Estándar | 🟢 Gama Alta / Servidor |
+| Parameter | 🟠 Low (< 6 GB) | 🔵 Mid (6 – 12 GB) | 🟢 High (> 12 GB) |
 |---|:---:|:---:|:---:|
-| **VRAM objetivo** | `< 6 GB` | `6 – 12 GB` | `> 12 GB` |
-| **Ejemplo GPU** | GTX 1650, RTX 3050 | RTX 3060, RTX 4070 | A100, H100, RTX 4090 |
-| **Precisión (`dtype`)** | `float16` | `float16` | `float32` |
-| **Resolución máxima** | **720p** | **1080p** | **Nativa (4K)** |
-| **Garbage Collection** | Agresiva (cada frame) | Cada 30 frames | Desactivada |
-| **Velocidad relativa** | 🐢 Lenta | 🏃 Moderada | 🚀 Máxima |
-| **Fidelidad visual** | Aceptable | Buena | Óptima |
+| Example GPU | GTX 1650, RTX 3050 | RTX 3060, RTX 4070 | A100, H100, RTX 4090 |
+| Precision | `float16` | `float16` | `float32` |
+| Max resolution | 720p | 1080p | Native (4K) |
+| GC strategy | Every frame | Every 30 frames | Disabled |
 
-> **Nota:** La detección del perfil es automática. El pipeline consulta `torch.cuda.get_device_properties(0).total_mem` al iniciar y sugiere el perfil adecuado, pero el usuario puede sobrescribirlo manualmente desde la interfaz web o la línea de comandos.
+Profile selection is automatic but can be overridden via the UI or `--profile` flag.
 
 ---
 
-## 🚀 Quick Start — Instalación en 3 pasos
+## Quick Start
 
-### Paso 1: Clonar el repositorio
+### 1 — Clone the repository
 
 ```bash
-git clone https://github.com/tu-usuario/sam3-video-censorship.git
+git clone https://github.com/your-org/sam3-video-censorship.git
 cd sam3-video-censorship
 ```
 
-### Paso 2: Ejecutar el script de setup
+### 2 — Run the setup script
 
 ```bash
 bash setup_sam3.sh
 source sam3_env/bin/activate
 ```
 
-> El script verifica dependencias del sistema (`python3`, `ffmpeg`, `nvcc`), crea el entorno virtual, instala PyTorch con CUDA, clona e instala SAM 3 en modo editable, y descarga las dependencias adicionales.
+The script verifies system dependencies, creates a virtual environment, installs
+PyTorch with CUDA support, pins the SAM 3 source to a known commit, and installs
+all project dependencies.
 
-### Paso 3: Autenticar en HuggingFace (obligatorio para el checkpoint)
+> **Supply-chain safety:** SAM 3 is cloned and pinned to a specific commit SHA
+> via the `SAM3_PINNED_COMMIT` environment variable. The script warns when this
+> is not set and refuses to silently pull new upstream code.
+
+### 3 — Authenticate with HuggingFace
 
 ```bash
-pip install huggingface_hub
 huggingface-cli login
 ```
 
-> ⚠️ El checkpoint de SAM 3 requiere **solicitar acceso** en [huggingface.co/facebook/sam3](https://huggingface.co/facebook/sam3). Una vez aprobado, la autenticación permite la descarga automática del modelo la primera vez que se ejecuta el pipeline.
+> The SAM 3 checkpoint requires requesting access at
+> [huggingface.co/facebook/sam3](https://huggingface.co/facebook/sam3).
+> Once approved, the pipeline downloads it automatically on first run.
 
 ---
 
-## 💻 Ejemplos de Uso
+## Usage
 
-### Línea de comandos
-
-Procesar un vídeo con prompts por defecto:
+### Streamlit Dashboard
 
 ```bash
-python censorship_pipeline.py input_video.mp4
+# Local access only (recommended default)
+streamlit run app.py --server.address 127.0.0.1 --server.port 8501
 ```
 
-Especificar prompts de censura y ruta de salida:
+Open `http://localhost:8501` in your browser.
+
+> **Network exposure:** If you need to serve the dashboard over a network,
+> place it behind a reverse proxy (nginx / Caddy) with TLS and authentication.
+> See the [Security](#security) section below.
+
+### Command-Line Interface
 
 ```bash
-python censorship_pipeline.py \
-  mi_video.mp4 \
-  "face, license plate, logo" \
-  resultado_censurado.mp4
+# Auto-detect hardware profile
+python censorship_pipeline.py input.mp4 "face, license plate" output.mp4
+
+# Force a specific profile
+python censorship_pipeline.py input.mp4 "person" output.mp4 --profile high
+
+# Pixelation effect with custom intensity
+python censorship_pipeline.py input.mp4 "logo" output.mp4 \
+  --censorship-type pixelate --intensity 40
 ```
 
-Forzar un perfil de hardware específico:
+Full argument reference:
 
-```bash
-python censorship_pipeline.py \
-  video_4k.mp4 \
-  "person, car" \
-  output.mp4 \
-  high
+```
+positional arguments:
+  input                 Input video file
+  prompts               Comma-separated text prompts (default: "face, license plate")
+  output                Output file (must be within the current directory)
+
+options:
+  --profile {auto,low,mid,high}
+  --censorship-type {black_box,gaussian_blur,pixelate}
+  --intensity N         Kernel / block size (default: 25)
 ```
 
-Perfiles disponibles: `auto` (detección automática), `low`, `mid`, `high`.
+### Python API
 
-### Interfaz Web con Streamlit
+```python
+from censorship_pipeline import (
+    VideoCensorshipPipeline,
+    auto_select_profile,
+    get_video_fps,
+    KNOWN_CHECKPOINT_HASHES,
+)
 
-```bash
-streamlit run app.py --server.port 8501 --server.address 0.0.0.0
+# Pin your checkpoint in production
+KNOWN_CHECKPOINT_HASHES["abc123...your_sha256..."] = "sam3-v1.0"
+
+profile = auto_select_profile()
+fps = get_video_fps("input.mp4")
+
+with VideoCensorshipPipeline(
+    sam3_checkpoint="weights/sam3.pt",
+    device="cuda",
+    hardware_profile=profile,
+) as pipeline:
+    audio, frames = pipeline.extract_audio_and_frames("input.mp4")
+    censored_frames = pipeline.process_video(
+        frames,
+        text_prompts=["face", "license plate"],
+        intensity=25,
+        censorship_type="gaussian_blur",
+    )
+    pipeline.assemble_final_video(censored_frames, audio, "output.mp4", fps)
+# All temp dirs are cleaned up automatically on context exit
 ```
-
-Accede a `http://localhost:8501` y disfruta de:
-
-- **Barra lateral:** Selector de perfil de hardware, dispositivo, checkpoint, intensidad y tipo de censura.
-- **Zona principal:** Arrastra y suelta tu vídeo, escribe los prompts y pulsa "Comenzar Procesamiento".
-- **Resultados:** Comparativa lado a lado del vídeo original vs censurado con botón de descarga directa.
 
 ---
 
-## 📂 Estructura del Proyecto
+## Project Structure
 
 ```
 sam3-video-censorship/
-├── setup_sam3.sh              # Script de automatización del entorno
-├── requirements.txt           # Dependencias Python
-├── censorship_pipeline.py     # Pipeline principal (VRAM-Adaptive)
-├── app.py                     # Dashboard Streamlit
-├── weights/                   # Directorio para checkpoints del modelo
-│   └── sam3.pt               # Se descarga automáticamente desde HF
-└── README.md                  # Este archivo
+├── censorship_pipeline.py   # Core pipeline (VRAM-adaptive, context manager)
+├── app.py                   # Streamlit dashboard
+├── setup_sam3.sh            # Reproducible environment setup
+├── requirements.txt         # Pinned Python dependencies
+├── weights/                 # Checkpoint directory (gitignored)
+│   └── sam3.pt              # Downloaded on first run
+└── README.md
 ```
 
 ---
 
-## ⚙️ Requisitos del Sistema
+## System Requirements
 
-| Dependencia | Versión mínima | Notas |
+| Dependency | Minimum | Notes |
 |---|---|---|
-| **Python** | 3.12+ | Requerido por SAM 3 |
-| **PyTorch** | 2.7+ | Con soporte CUDA |
-| **CUDA Toolkit** | 12.6+ | Para aceleración GPU |
-| **FFmpeg** | 5.0+ | Extracción de frames y audio |
-| **Git** | 2.0+ | Clonado del repositorio SAM 3 |
-| **GPU (recomendada)** | 4+ GB VRAM | Mínimo GTX 1650 |
+| Python | 3.12+ | Required by SAM 3 |
+| PyTorch | 2.10+ | CUDA build installed by `setup_sam3.sh` |
+| CUDA Toolkit | 12.6+ | GPU acceleration |
+| FFmpeg | 5.0+ | Frame extraction and audio remux |
+| Git | 2.0+ | SAM 3 repository checkout |
+| GPU (recommended) | 4+ GB VRAM | GTX 1650 minimum |
 
 ---
 
-## 🤝 Contribuir
+## Security
 
-¡Las contribuciones son bienvenidas! Este proyecto es open source y busca mejorar continuamente.
+This section documents the threat model and mitigations implemented in the codebase.
 
-- 🐛 **¿Encontraste un bug?** Abre un [Issue](https://github.com/tu-usuario/sam3-video-censorship/issues) con una descripción clara y pasos para reproducirlo.
-- 💡 **¿Tienes una idea?** Abre una [Discussion](https://github.com/tu-usuario/sam3-video-censorship/discussions) para proponer nuevas funcionalidades.
-- 🔧 **¿Quieres contribuir código?** Haz un fork, crea una rama con tu cambio (`feature/nueva-funcionalidad`) y abre un **Pull Request**.
+### Checkpoint path restriction
 
-### Guía rápida para PRs
+The Streamlit UI restricts the checkpoint path to the `weights/` subdirectory
+of the project. Any path outside this directory is silently rejected and the
+pipeline falls back to automatic HuggingFace download. This prevents
+path-traversal attacks where a malicious user could point the field at
+`/etc/passwd` or another sensitive file, which `torch.load` (pickle-based)
+would then deserialise and potentially execute.
+
+### Checkpoint integrity verification
+
+`KNOWN_CHECKPOINT_HASHES` in `censorship_pipeline.py` maps SHA-256 fingerprints
+to version labels. Populate it before deploying to production:
+
+```python
+from censorship_pipeline import KNOWN_CHECKPOINT_HASHES
+KNOWN_CHECKPOINT_HASHES["<sha256_of_your_sam3.pt>"] = "sam3-v1.0"
+```
+
+The pipeline refuses to load a checkpoint whose hash is not in this dict,
+guarding against supply-chain substitution of the model file.
+
+### FFmpeg input sanitisation
+
+All values interpolated into FFmpeg arguments (frame duration from `ffprobe`,
+resolution from hardware profiles) are validated with a strict decimal regex
+(`^\d+(\.\d+)?$`) or enforced as `int` before use, preventing filtergraph
+injection via crafted video containers.
+
+### Text-prompt sanitisation
+
+User-supplied prompts are validated against a safe-character allowlist before
+being passed to SAM 3 or rendered in the UI. HTML encoding is applied when
+embedding prompts in Streamlit status messages.
+
+### Error handling
+
+Internal errors are logged server-side with a full traceback (`logging.exception`)
+but the browser receives only a generic message. This prevents leaking server
+paths, library versions, or internal state to unauthenticated users.
+
+### CLI output path restriction
+
+The CLI validates that the output path resolves to a location within the current
+working directory, preventing accidental or malicious writes to arbitrary
+filesystem locations.
+
+### Network exposure
+
+The `setup_sam3.sh` summary and README examples default to
+`--server.address 127.0.0.1`. For networked deployments:
+
+1. Use a reverse proxy (nginx/Caddy) with TLS termination.
+2. Add HTTP Basic Auth or Streamlit's built-in `[auth]` configuration.
+3. Apply rate limiting and maximum upload size enforcement at the proxy layer.
+
+### Supply-chain (SAM 3 dependency)
+
+`setup_sam3.sh` pins the SAM 3 clone to a commit SHA via the
+`SAM3_PINNED_COMMIT` environment variable. The script never runs `git pull`
+silently — it checks the current HEAD against the expected SHA and only fetches
+if a specific pinned upgrade is requested.
+
+---
+
+## Contributing
+
+Contributions are welcome.
+
+- **Bug reports:** Open an [Issue](https://github.com/your-org/sam3-video-censorship/issues) with reproduction steps.
+- **Feature proposals:** Start a [Discussion](https://github.com/your-org/sam3-video-censorship/discussions).
+- **Code changes:** Fork → branch (`feat/my-change`) → PR against `main`.
 
 ```bash
-# 1. Fork y clona tu fork
-git clone https://github.com/tu-usuario/sam3-video-censorship.git
-
-# 2. Crea una rama
-git checkout -b feature/mi-mejora
-
-# 3. Haz tus cambios y commitea
-git add .
-git commit -m "feat: descripción clara del cambio"
-
-# 4. Push y abre PR
-git push origin feature/mi-mejora
+git checkout -b feat/my-change
+# ... make changes ...
+git commit -m "feat: clear description of the change"
+git push origin feat/my-change
 ```
 
----
-
-## 📄 Licencia
-
-Este proyecto utiliza **SAM 3** de Meta, que está licenciado bajo la [SAM License](https://github.com/facebookresearch/sam3/blob/main/LICENSE).
-
-El código de este pipeline (setup, pipeline y dashboard) se distribuye bajo la licencia **MIT**.
-
-> El uso de los checkpoints de SAM 3 requiere aceptar los términos de la licencia de Meta. Consulta [huggingface.co/facebook/sam3](https://huggingface.co/facebook/sam3) para más detalles.
+Please ensure any new user-facing input goes through validation before use,
+and that internal errors are logged server-side rather than surfaced to the UI.
 
 ---
 
-## 📚 Referencias
+## License
 
-- **SAM 3 Paper:** [SAM 3: Segment Anything with Concepts](https://ai.meta.com/research/publications/sam-3-segment-anything-with-concepts/)
-- **Repositorio oficial:** [facebookresearch/sam3](https://github.com/facebookresearch/sam3)
-- **Demo interactiva:** [segment-anything.com](https://segment-anything.com/)
+The pipeline code (`censorship_pipeline.py`, `app.py`, `setup_sam3.sh`) is
+released under the **MIT License** — see [`LICENSE`](LICENSE).
+
+SAM 3 model weights are subject to Meta's
+[SAM License](https://github.com/facebookresearch/sam3/blob/main/LICENSE).
+Accept the terms at [huggingface.co/facebook/sam3](https://huggingface.co/facebook/sam3)
+before downloading.
+
+---
+
+## References
+
+- **SAM 3 paper:** [Segment Anything with Concepts](https://ai.meta.com/research/publications/sam-3-segment-anything-with-concepts/)
+- **Official repo:** [facebookresearch/sam3](https://github.com/facebookresearch/sam3)
 - **Checkpoints:** [huggingface.co/facebook/sam3](https://huggingface.co/facebook/sam3)
 
 ---
-
-<p align="center">
-  <em>Hecho con :heart: para la comunidad de visión artificial y privacidad digital.</em>
-</p>
 
 <p align="center">
   <sub>Powered by Meta SAM 3 · PyTorch · OpenCV · FFmpeg · Streamlit</sub>
