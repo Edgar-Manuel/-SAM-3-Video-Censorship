@@ -1,32 +1,66 @@
 """
-censorship_pipeline.py — VRAM-Adaptive Video Censorship Pipeline using SAM 3 + OpenCV
+censorship_pipeline.py — VRAM-Adaptive Video Censorship Pipeline
 
 Applies censorship masks (Gaussian blur, pixelation, black box) over objects
 detected and tracked by SAM 3 via text prompts, with dynamic hardware profiles
-that adapt precision, memory management, and resolution to the GPU capabilities.
+that adapt precision, memory management, and resolution to GPU capabilities.
 """
 
+from __future__ import annotations
+
+import argparse
 import gc
 import glob
+import hashlib
+import logging
 import os
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
-from dataclasses import dataclass, field
-from typing import Optional
+from dataclasses import dataclass
+from typing import Callable, Optional
 
 import cv2
 import numpy as np
 import torch
 
+__all__ = [
+    "HardwareProfile",
+    "LOW_END_PROFILE",
+    "MID_RANGE_PROFILE",
+    "HIGH_END_PROFILE",
+    "HARDWARE_PROFILES",
+    "KNOWN_CHECKPOINT_HASHES",
+    "VideoCensorshipPipeline",
+    "auto_select_profile",
+    "detect_gpu_vram_gb",
+    "get_video_fps",
+]
 
-# ====================================================================== #
-#  Hardware Profiles
-# ====================================================================== #
+_log = logging.getLogger(__name__)
+
+# ── Validation constants ──────────────────────────────────────────────────── #
+
+# Accepts only plain decimal numbers from ffprobe output before FFmpeg interpolation.
+_DURATION_RE = re.compile(r"^\d+(\.\d+)?$")
+
+_VALID_CENSORSHIP_TYPES: frozenset[str] = frozenset({"gaussian_blur", "pixelate", "black_box"})
+
+# SHA-256 fingerprints of trusted checkpoint files.
+# Populate this dict before deploying to production:
+#   {"<sha256_hex>": "<version_label>", ...}
+# Leave empty to skip integrity verification (not recommended for production).
+KNOWN_CHECKPOINT_HASHES: dict[str, str] = {}
+
+
+# ── Hardware Profiles ─────────────────────────────────────────────────────── #
 
 @dataclass(frozen=True)
 class HardwareProfile:
-    """Defines compute parameters for a given GPU tier."""
+    """Immutable compute parameters for a given GPU tier."""
+
     dtype: torch.dtype
     aggressive_garbage_collection: bool
     max_resolution: Optional[int]
@@ -65,12 +99,19 @@ HARDWARE_PROFILES: dict[str, HardwareProfile] = {
 }
 
 
-# ====================================================================== #
-#  Pipeline
-# ====================================================================== #
+# ── Pipeline ──────────────────────────────────────────────────────────────── #
 
 class VideoCensorshipPipeline:
-    """Main pipeline class for SAM 3-based video censorship."""
+    """VRAM-adaptive video censorship pipeline backed by SAM 3.
+
+    Supports the context manager protocol so all temporary directories
+    are cleaned up automatically::
+
+        with VideoCensorshipPipeline(checkpoint_path, device, profile) as p:
+            audio, frames = p.extract_audio_and_frames(video)
+            out_dir = p.process_video(frames, prompts)
+            p.assemble_final_video(out_dir, audio, output_path, fps)
+    """
 
     def __init__(
         self,
@@ -78,84 +119,128 @@ class VideoCensorshipPipeline:
         device: str = "cuda",
         hardware_profile: HardwareProfile = MID_RANGE_PROFILE,
     ) -> None:
-        """
-        Initialize the SAM 3 video predictor with hardware-aware settings.
-
-        Args:
-            sam3_checkpoint: Optional local path to the .pt checkpoint.
-                             If None, downloads automatically from HuggingFace.
-            device: Device string, e.g. "cuda", "cuda:0", or "cpu".
-            hardware_profile: HardwareProfile controlling dtype, GC strategy,
-                              and maximum frame resolution.
-        """
         self.device = device
         self.checkpoint_path = sam3_checkpoint
         self.profile = hardware_profile
         self.predictor = None
+        self._temp_dirs: list[str] = []
         self._load_model()
 
-    def _load_model(self) -> None:
-        """Load the SAM 3 video predictor model."""
-        from sam3.model_builder import build_sam3_video_predictor
+    def __enter__(self) -> "VideoCensorshipPipeline":
+        return self
 
-        gpus = range(torch.cuda.device_count()) if self.device.startswith("cuda") else [0]
+    def __exit__(self, *_: object) -> None:
+        self.cleanup()
+
+    def cleanup(self) -> None:
+        """Remove all managed temporary directories and release GPU memory."""
+        for d in self._temp_dirs:
+            if os.path.exists(d):
+                shutil.rmtree(d, ignore_errors=True)
+        self._temp_dirs.clear()
+        if self.device.startswith("cuda") and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            gc.collect()
+
+    # ── Model loading ──────────────────────────────────────────────────── #
+
+    def _verify_checkpoint_integrity(self, path: str) -> None:
+        """Compute SHA-256 of *path* and validate against KNOWN_CHECKPOINT_HASHES.
+
+        Raises ValueError if the hash does not match any known fingerprint.
+        No-ops when KNOWN_CHECKPOINT_HASHES is empty (development convenience).
+        """
+        if not KNOWN_CHECKPOINT_HASHES:
+            _log.warning(
+                "KNOWN_CHECKPOINT_HASHES is empty — checkpoint integrity not verified. "
+                "Populate it in production to guard against supply-chain attacks."
+            )
+            return
+
+        sha = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                sha.update(chunk)
+        digest = sha.hexdigest()
+
+        if digest not in KNOWN_CHECKPOINT_HASHES:
+            raise ValueError(
+                f"Checkpoint integrity check failed.\n"
+                f"  File   : {path}\n"
+                f"  SHA-256: {digest}\n"
+                "Add this hash to KNOWN_CHECKPOINT_HASHES or replace the checkpoint file."
+            )
+        _log.info(
+            "Checkpoint integrity OK — %s (%s…)",
+            KNOWN_CHECKPOINT_HASHES[digest],
+            digest[:16],
+        )
+
+    def _load_model(self) -> None:
+        """Instantiate the SAM 3 video predictor after verifying checkpoint integrity."""
+        from sam3.model_builder import build_sam3_video_predictor  # type: ignore[import]
+
+        if self.checkpoint_path:
+            self._verify_checkpoint_integrity(self.checkpoint_path)
+
+        gpus = list(range(torch.cuda.device_count())) if self.device.startswith("cuda") else [0]
         self.predictor = build_sam3_video_predictor(
             checkpoint_path=self.checkpoint_path,
             gpus_to_use=gpus,
         )
-        dtype_name = "float16" if self.profile.dtype == torch.float16 else "float32"
-        print(
-            f"[Pipeline] SAM 3 loaded — device={self.device}, "
-            f"dtype={dtype_name}, max_res={self.profile.max_resolution or 'native'}, "
-            f"aggressive_gc={self.profile.aggressive_garbage_collection}"
+        dtype_label = "float16" if self.profile.dtype == torch.float16 else "float32"
+        _log.info(
+            "SAM 3 loaded — device=%s dtype=%s max_res=%s aggressive_gc=%s",
+            self.device,
+            dtype_label,
+            self.profile.max_resolution or "native",
+            self.profile.aggressive_garbage_collection,
         )
 
-    # ------------------------------------------------------------------ #
-    #  FFmpeg helpers
-    # ------------------------------------------------------------------ #
+    # ── FFmpeg helpers ─────────────────────────────────────────────────── #
 
     @staticmethod
     def _run_ffmpeg(args: list[str]) -> None:
-        """Run an FFmpeg command, raising on failure."""
+        """Execute an FFmpeg command, raising RuntimeError on non-zero exit."""
         cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"] + args
         result = subprocess.run(cmd, capture_output=True, text=True)
         if result.returncode != 0:
-            raise RuntimeError(f"FFmpeg failed:\n{result.stderr}")
+            raise RuntimeError(f"FFmpeg error:\n{result.stderr.strip()}")
+
+    # ── Extraction ─────────────────────────────────────────────────────── #
 
     def extract_audio_and_frames(self, video_path: str) -> tuple[str, str]:
-        """
-        Extract audio track and decode all frames to a temporary directory,
-        optionally downscaling to the profile's max_resolution.
-
-        Args:
-            video_path: Path to the input video file.
+        """Decode *video_path* into a managed temp directory.
 
         Returns:
-            Tuple of (audio_path, frame_directory).
+            (audio_path, frame_directory) — both inside a temp dir tracked for cleanup.
         """
         tmp_dir = tempfile.mkdtemp(prefix="sam3_censor_")
+        self._temp_dirs.append(tmp_dir)
+
         frame_dir = os.path.join(tmp_dir, "frames")
         os.makedirs(frame_dir, exist_ok=True)
-
         audio_path = os.path.join(tmp_dir, "audio.aac")
 
-        # Extract audio (copy codec)
-        self._run_ffmpeg([
-            "-i", video_path,
-            "-vn",
-            "-acodec", "copy",
-            audio_path,
-        ])
+        # Extract audio (stream copy to preserve quality without re-encoding)
+        self._run_ffmpeg(["-i", video_path, "-vn", "-acodec", "copy", audio_path])
 
         if not os.path.exists(audio_path) or os.path.getsize(audio_path) == 0:
-            probe_cmd = [
-                "ffprobe", "-v", "error",
-                "-show_entries", "format=duration",
-                "-of", "csv=p=0",
-                video_path,
-            ]
-            result = subprocess.run(probe_cmd, capture_output=True, text=True)
-            duration = result.stdout.strip() if result.returncode == 0 else "10"
+            # No audio track — synthesise silence of the correct duration.
+            # Validate ffprobe output strictly before interpolating into a
+            # lavfi filter argument; reject anything that is not a plain decimal.
+            probe = subprocess.run(
+                [
+                    "ffprobe", "-v", "error",
+                    "-show_entries", "format=duration",
+                    "-of", "csv=p=0",
+                    video_path,
+                ],
+                capture_output=True,
+                text=True,
+            )
+            raw_duration = probe.stdout.strip()
+            duration = raw_duration if _DURATION_RE.match(raw_duration) else "10"
             self._run_ffmpeg([
                 "-f", "lavfi",
                 "-i", f"anullsrc=duration={duration}:sample_rate=44100",
@@ -163,34 +248,32 @@ class VideoCensorshipPipeline:
                 audio_path,
             ])
 
-        # Build scale filter based on profile max_resolution
-        scale_filter = ""
+        # Build the optional scale filter.
+        # max_resolution is always an int from the frozen HardwareProfile dataclass,
+        # but we cast explicitly to prevent future code paths from injecting non-integers.
+        frame_args: list[str] = ["-i", video_path, "-q:v", "2", "-start_number", "0"]
         if self.profile.max_resolution is not None:
-            max_h = self.profile.max_resolution
-            scale_filter = f"-vf", f"scale='min(iw,{max_h}*16/9)':'min(ih,{max_h})':force_original_aspect_ratio=decrease,pad={max_h}*16/9:{max_h}:(ow-iw)/2:(oh-ih)/2:black"
-
-        frame_args: list[str] = [
-            "-i", video_path,
-            "-q:v", "2",
-            "-start_number", "0",
-        ]
-        if scale_filter:
-            frame_args.extend(scale_filter)
+            max_h = int(self.profile.max_resolution)
+            frame_args += [
+                "-vf",
+                (
+                    f"scale='min(iw,{max_h}*16/9)':'min(ih,{max_h})'"
+                    f":force_original_aspect_ratio=decrease,"
+                    f"pad={max_h}*16/9:{max_h}:(ow-iw)/2:(oh-ih)/2:black"
+                ),
+            ]
         frame_args.append(os.path.join(frame_dir, "%05d.jpg"))
-
         self._run_ffmpeg(frame_args)
 
-        frame_count = len(glob.glob(os.path.join(frame_dir, "*.jpg")))
-        if frame_count == 0:
-            raise RuntimeError(f"No frames extracted from {video_path}")
+        n_frames = len(glob.glob(os.path.join(frame_dir, "*.jpg")))
+        if n_frames == 0:
+            raise RuntimeError(f"No frames were extracted from {video_path!r}")
 
         res_note = f" (downscaled to {self.profile.max_resolution}p)" if self.profile.max_resolution else ""
-        print(f"[Pipeline] Extracted {frame_count} frames{res_note} and audio to {tmp_dir}")
+        _log.info("Extracted %d frames%s + audio → %s", n_frames, res_note, tmp_dir)
         return audio_path, frame_dir
 
-    # ------------------------------------------------------------------ #
-    #  SAM 3 processing + censorship application
-    # ------------------------------------------------------------------ #
+    # ── Censorship application ─────────────────────────────────────────── #
 
     def _apply_censorship_to_frame(
         self,
@@ -199,18 +282,12 @@ class VideoCensorshipPipeline:
         intensity: int,
         censorship_type: str = "gaussian_blur",
     ) -> np.ndarray:
-        """
-        Apply censorship effect to regions indicated by the binary mask.
-
-        Args:
-            frame: HxWx3 uint8 BGR frame.
-            combined_mask: HxW uint8 binary mask (255 = censor region).
-            intensity: Effect intensity (kernel size for blur, pixel size proxy for pixelate).
-            censorship_type: One of "gaussian_blur", "pixelate", "black_box".
-
-        Returns:
-            Censored HxWx3 uint8 BGR frame.
-        """
+        """Blend the selected effect over the masked pixels of *frame*."""
+        if censorship_type not in _VALID_CENSORSHIP_TYPES:
+            raise ValueError(
+                f"Invalid censorship_type={censorship_type!r}. "
+                f"Must be one of {sorted(_VALID_CENSORSHIP_TYPES)}."
+            )
         if combined_mask.sum() == 0:
             return frame
 
@@ -221,112 +298,79 @@ class VideoCensorshipPipeline:
         if censorship_type == "pixelate":
             pixel_size = max(4, intensity // 7)
             h, w = frame.shape[:2]
-            small_w = max(1, w // pixel_size)
-            small_h = max(1, h // pixel_size)
-            temp = cv2.resize(frame, (small_w, small_h), interpolation=cv2.INTER_NEAREST)
-            processed = cv2.resize(temp, (w, h), interpolation=cv2.INTER_NEAREST)
-        else:
+            small = cv2.resize(
+                frame,
+                (max(1, w // pixel_size), max(1, h // pixel_size)),
+                interpolation=cv2.INTER_NEAREST,
+            )
+            processed = cv2.resize(small, (w, h), interpolation=cv2.INTER_NEAREST)
+        else:  # gaussian_blur
             kernel = intensity if intensity % 2 == 1 else intensity + 1
             processed = cv2.GaussianBlur(frame, (kernel, kernel), 0)
 
-        alpha = combined_mask.astype(np.float32) / 255.0
-        alpha = np.stack([alpha] * 3, axis=-1)
-
-        blended = (processed.astype(np.float32) * alpha +
-                   frame.astype(np.float32) * (1.0 - alpha))
+        alpha = np.stack([combined_mask.astype(np.float32) / 255.0] * 3, axis=-1)
+        blended = (
+            processed.astype(np.float32) * alpha
+            + frame.astype(np.float32) * (1.0 - alpha)
+        )
         return np.clip(blended, 0, 255).astype(np.uint8)
 
-    def _collect_masks_from_outputs(self, outputs: dict, orig_h: int, orig_w: int) -> np.ndarray:
-        """
-        Combine all object masks from a single frame's SAM 3 output into one binary mask.
-
-        Args:
-            outputs: The "outputs" dict from a SAM 3 propagate response.
-            orig_h: Original frame height.
-            orig_w: Original frame width.
-
-        Returns:
-            HxW uint8 binary mask (255 where any object is present).
-        """
+    def _collect_masks_from_outputs(
+        self,
+        outputs: dict,
+        orig_h: int,
+        orig_w: int,
+    ) -> np.ndarray:
+        """Merge all per-object masks from a SAM 3 propagate response into one mask."""
         combined = np.zeros((orig_h, orig_w), dtype=np.uint8)
 
-        masks_data = outputs.get("out_binary_masks", None)
+        def _merge(m: np.ndarray) -> None:
+            if m.ndim == 3:
+                m = m.squeeze(0)
+            if m.ndim == 3:
+                m = m.squeeze(-1)
+            if m.shape != (orig_h, orig_w):
+                m = cv2.resize(m.astype(np.float32), (orig_w, orig_h))
+            np.maximum(combined, (m > 0.5).astype(np.uint8) * 255, out=combined)
 
-        if masks_data is not None:
-            if isinstance(masks_data, list):
-                for mask_obj in masks_data:
-                    if isinstance(mask_obj, torch.Tensor):
-                        m = mask_obj.cpu().numpy()
-                    elif isinstance(mask_obj, np.ndarray):
-                        m = mask_obj
-                    else:
-                        continue
-                    if m.ndim == 3:
-                        m = m.squeeze(0)
-                    if m.ndim == 3:
-                        m = m.squeeze(-1)
-                    if m.shape != (orig_h, orig_w):
-                        m = cv2.resize(m.astype(np.float32), (orig_w, orig_h))
-                        m = (m > 0.5).astype(np.uint8) * 255
-                    else:
-                        m = (m > 0.5).astype(np.uint8) * 255
-                    combined = np.maximum(combined, m)
-            elif isinstance(masks_data, torch.Tensor):
-                m = masks_data.cpu().numpy()
-                if m.ndim == 4:
-                    m = m.squeeze(0)
-                if m.ndim == 3:
-                    for i in range(m.shape[0]):
-                        single = m[i]
-                        if single.shape != (orig_h, orig_w):
-                            single = cv2.resize(single.astype(np.float32), (orig_w, orig_h))
-                            single = (single > 0.5).astype(np.uint8) * 255
-                        else:
-                            single = (single > 0.5).astype(np.uint8) * 255
-                        combined = np.maximum(combined, single)
-                elif m.ndim == 2:
-                    if m.shape != (orig_h, orig_w):
-                        m = cv2.resize(m.astype(np.float32), (orig_w, orig_h))
-                        m = (m > 0.5).astype(np.uint8) * 255
-                    else:
-                        m = (m > 0.5).astype(np.uint8) * 255
-                    combined = np.maximum(combined, m)
-
-        if combined.sum() == 0:
-            masks_data = outputs.get("masks", None)
-            if masks_data is not None:
-                if isinstance(masks_data, list):
-                    for mask_obj in masks_data:
-                        if isinstance(mask_obj, torch.Tensor):
-                            m = mask_obj.cpu().numpy()
-                        elif isinstance(mask_obj, np.ndarray):
-                            m = mask_obj
-                        else:
-                            continue
-                        if m.ndim == 3:
-                            m = m.squeeze(0)
-                        if m.ndim == 3:
-                            m = m.squeeze(-1)
-                        if m.shape != (orig_h, orig_w):
-                            m = cv2.resize(m.astype(np.float32), (orig_w, orig_h))
-                            m = (m > 0.5).astype(np.uint8) * 255
-                        else:
-                            m = (m > 0.5).astype(np.uint8) * 255
-                        combined = np.maximum(combined, m)
+        for key in ("out_binary_masks", "masks"):
+            data = outputs.get(key)
+            if data is None:
+                continue
+            if isinstance(data, list):
+                for obj in data:
+                    if isinstance(obj, torch.Tensor):
+                        _merge(obj.cpu().numpy())
+                    elif isinstance(obj, np.ndarray):
+                        _merge(obj)
+            elif isinstance(data, torch.Tensor):
+                arr = data.cpu().numpy()
+                if arr.ndim == 4:
+                    arr = arr.squeeze(0)
+                if arr.ndim == 3:
+                    for i in range(arr.shape[0]):
+                        _merge(arr[i])
+                else:
+                    _merge(arr)
+            if combined.any():
+                break  # out_binary_masks takes priority over masks
 
         return combined
 
     def _cuda_cleanup(self, frame_idx: int) -> None:
-        """Perform GPU memory cleanup according to the active hardware profile."""
+        """Release GPU memory according to the active hardware profile."""
         if not self.device.startswith("cuda"):
             return
-
         if self.profile.aggressive_garbage_collection:
             torch.cuda.empty_cache()
             gc.collect()
-        elif self.profile.gc_every_n_frames > 0:
-            if (frame_idx + 1) % self.profile.gc_every_n_frames == 0:
-                torch.cuda.empty_cache()
+        elif (
+            self.profile.gc_every_n_frames > 0
+            and (frame_idx + 1) % self.profile.gc_every_n_frames == 0
+        ):
+            torch.cuda.empty_cache()
+
+    # ── SAM 3 propagation ──────────────────────────────────────────────── #
 
     def process_video(
         self,
@@ -334,121 +378,118 @@ class VideoCensorshipPipeline:
         text_prompts: list[str],
         intensity: int = 25,
         censorship_type: str = "gaussian_blur",
-        progress_callback=None,
+        progress_callback: Optional[Callable[[int, int], None]] = None,
     ) -> str:
-        """
-        Run SAM 3 segmentation + tracking on all frames and apply censorship.
-
-        Args:
-            frame_dir: Directory containing sequentially numbered JPEG frames.
-            text_prompts: List of text concept strings.
-            intensity: Effect intensity parameter.
-            censorship_type: One of "gaussian_blur", "pixelate", "black_box".
-            progress_callback: Optional callable(current, total) for progress updates.
+        """Run SAM 3 segmentation + tracking on all frames and apply censorship.
 
         Returns:
-            Path to the directory containing processed (censored) frames.
+            Path to the managed temp directory containing censored JPEG frames.
         """
-        assert self.predictor is not None, "Model not loaded"
+        if self.predictor is None:
+            raise RuntimeError(
+                "SAM 3 predictor is not loaded. "
+                "Ensure _load_model() completed successfully."
+            )
+        if censorship_type not in _VALID_CENSORSHIP_TYPES:
+            raise ValueError(
+                f"Invalid censorship_type={censorship_type!r}. "
+                f"Must be one of {sorted(_VALID_CENSORSHIP_TYPES)}."
+            )
 
-        frame_paths = sorted(
-            glob.glob(os.path.join(frame_dir, "*.jpg")),
-            key=lambda p: int(os.path.splitext(os.path.basename(p))[0]),
-        )
+        frame_paths = _sorted_frame_paths(frame_dir)
         total_frames = len(frame_paths)
         if total_frames == 0:
-            raise RuntimeError(f"No JPEG frames found in {frame_dir}")
+            raise RuntimeError(f"No JPEG frames found in {frame_dir!r}")
 
-        sample_frame = cv2.imread(frame_paths[0])
-        orig_h, orig_w = sample_frame.shape[:2]
+        sample = cv2.imread(frame_paths[0])
+        if sample is None:
+            raise RuntimeError(f"Unable to read sample frame: {frame_paths[0]!r}")
+        orig_h, orig_w = sample.shape[:2]
 
         output_dir = tempfile.mkdtemp(prefix="sam3_censored_")
-        print(f"[Pipeline] Output frames will be saved to {output_dir}")
+        self._temp_dirs.append(output_dir)
+        _log.info("Censored frames → %s", output_dir)
 
-        session_id = None
+        session_id: Optional[str] = None
         try:
             response = self.predictor.handle_request(
-                request=dict(
-                    type="start_session",
-                    resource_path=frame_dir,
-                )
+                request={"type": "start_session", "resource_path": frame_dir}
             )
             session_id = response["session_id"]
-            print(f"[Pipeline] Session started: {session_id}")
+            _log.info("SAM 3 session started: %s", session_id)
 
             for prompt in text_prompts:
-                print(f"[Pipeline] Adding text prompt: '{prompt}'")
+                _log.debug("Adding text prompt: %r", prompt)
                 self.predictor.handle_request(
-                    request=dict(
-                        type="add_prompt",
-                        session_id=session_id,
-                        frame_index=0,
-                        text=prompt,
-                    )
+                    request={
+                        "type": "add_prompt",
+                        "session_id": session_id,
+                        "frame_index": 0,
+                        "text": prompt,
+                    }
                 )
 
-            print(f"[Pipeline] Propagating through {total_frames} frames...")
-
+            _log.info("Propagating through %d frames…", total_frames)
             for response in self.predictor.handle_stream_request(
-                request=dict(
-                    type="propagate_in_video",
-                    session_id=session_id,
-                )
+                request={"type": "propagate_in_video", "session_id": session_id}
             ):
-                frame_idx = response["frame_index"]
-                outputs = response["outputs"]
-
-                mask = self._collect_masks_from_outputs(outputs, orig_h, orig_w)
-
-                frame = cv2.imread(frame_paths[frame_idx])
-                if frame is None:
-                    print(f"[WARN] Could not read frame {frame_idx}, skipping")
+                frame_idx: int = response["frame_index"]
+                if not (0 <= frame_idx < total_frames):
+                    _log.warning(
+                        "frame_idx %d out of range [0, %d); skipping",
+                        frame_idx,
+                        total_frames,
+                    )
                     continue
 
-                censored_frame = self._apply_censorship_to_frame(
+                mask = self._collect_masks_from_outputs(
+                    response["outputs"], orig_h, orig_w
+                )
+                frame = cv2.imread(frame_paths[frame_idx])
+                if frame is None:
+                    _log.warning("Could not read frame %d; skipping", frame_idx)
+                    continue
+
+                censored = self._apply_censorship_to_frame(
                     frame, mask, intensity, censorship_type
                 )
-
-                out_path = os.path.join(output_dir, f"{frame_idx:05d}.jpg")
-                cv2.imwrite(out_path, censored_frame)
+                cv2.imwrite(
+                    os.path.join(output_dir, f"{frame_idx:05d}.jpg"), censored
+                )
 
                 self._cuda_cleanup(frame_idx)
-
                 if progress_callback is not None:
                     progress_callback(frame_idx + 1, total_frames)
 
                 if (frame_idx + 1) % 30 == 0 or frame_idx == total_frames - 1:
-                    mask_pixels = int(mask.sum() / 255)
-                    print(f"  Frame {frame_idx + 1}/{total_frames}  "
-                          f"(mask pixels: {mask_pixels})")
+                    _log.debug(
+                        "Frame %d/%d — mask pixels: %d",
+                        frame_idx + 1,
+                        total_frames,
+                        int(mask.sum() / 255),
+                    )
 
-            print(f"[Pipeline] All {total_frames} frames processed.")
+            _log.info("All %d frames processed.", total_frames)
 
-        except Exception as exc:
-            print(f"[ERROR] During video processing: {exc}")
+        except Exception:
+            _log.exception("Error during SAM 3 propagation")
             raise
         finally:
             if session_id is not None:
                 try:
                     self.predictor.handle_request(
-                        request=dict(
-                            type="close_session",
-                            session_id=session_id,
-                        )
+                        request={"type": "close_session", "session_id": session_id}
                     )
-                    print("[Pipeline] Session closed, GPU resources released.")
-                except Exception as e:
-                    print(f"[WARN] Could not close session cleanly: {e}")
-
+                    _log.info("SAM 3 session closed.")
+                except Exception:  # noqa: BLE001
+                    _log.warning("Could not close SAM 3 session cleanly.", exc_info=True)
             if self.device.startswith("cuda"):
                 torch.cuda.empty_cache()
                 gc.collect()
 
         return output_dir
 
-    # ------------------------------------------------------------------ #
-    #  Reassemble final video
-    # ------------------------------------------------------------------ #
+    # ── Assembly ───────────────────────────────────────────────────────── #
 
     def assemble_final_video(
         self,
@@ -457,84 +498,87 @@ class VideoCensorshipPipeline:
         output_path: str,
         fps: float = 30.0,
     ) -> None:
-        """
-        Reassemble processed frames into a video and re-inject the original audio.
-
-        Args:
-            processed_frame_dir: Directory with censored JPEG frames.
-            audio_path: Path to the extracted audio file.
-            output_path: Destination path for the final censored video.
-            fps: Frames per second of the output video.
-        """
-        video_no_audio = output_path + ".no_audio.mp4"
-
-        self._run_ffmpeg([
-            "-framerate", str(fps),
-            "-pattern_type", "glob",
-            "-i", os.path.join(processed_frame_dir, "*.jpg"),
-            "-c:v", "libx264",
-            "-preset", "medium",
-            "-crf", "18",
-            "-pix_fmt", "yuv420p",
-            video_no_audio,
-        ])
-        print(f"[Pipeline] Video without audio created: {video_no_audio}")
-
-        self._run_ffmpeg([
-            "-i", video_no_audio,
-            "-i", audio_path,
-            "-c:v", "copy",
-            "-c:a", "aac",
-            "-b:a", "192k",
-            "-shortest",
-            "-map", "0:v:0",
-            "-map", "1:a:0",
-            output_path,
-        ])
-        print(f"[Pipeline] Final censored video saved: {output_path}")
-
-        if os.path.exists(video_no_audio):
-            os.remove(video_no_audio)
+        """Reassemble censored frames and original audio into the final video."""
+        intermediate = output_path + ".no_audio.tmp.mp4"
+        try:
+            self._run_ffmpeg([
+                "-framerate", str(fps),
+                "-pattern_type", "glob",
+                "-i", os.path.join(processed_frame_dir, "*.jpg"),
+                "-c:v", "libx264",
+                "-preset", "medium",
+                "-crf", "18",
+                "-pix_fmt", "yuv420p",
+                intermediate,
+            ])
+            self._run_ffmpeg([
+                "-i", intermediate,
+                "-i", audio_path,
+                "-c:v", "copy",
+                "-c:a", "aac",
+                "-b:a", "192k",
+                "-shortest",
+                "-map", "0:v:0",
+                "-map", "1:a:0",
+                output_path,
+            ])
+            _log.info("Final censored video saved: %s", output_path)
+        finally:
+            if os.path.exists(intermediate):
+                os.remove(intermediate)
 
 
-# ====================================================================== #
-#  Utility
-# ====================================================================== #
+# ── Utilities ─────────────────────────────────────────────────────────────── #
+
+def _sorted_frame_paths(frame_dir: str) -> list[str]:
+    """Return frame JPEG paths sorted numerically by filename stem.
+
+    Raises ValueError if any filename is not a zero-padded integer,
+    which guards against symlink or temp-dir pollution attacks.
+    """
+    paths = glob.glob(os.path.join(frame_dir, "*.jpg"))
+    for p in paths:
+        stem = os.path.splitext(os.path.basename(p))[0]
+        if not stem.isdigit():
+            raise ValueError(
+                f"Unexpected frame filename: {p!r}. "
+                "Expected zero-padded integer (e.g. 00042.jpg)."
+            )
+    return sorted(paths, key=lambda p: int(os.path.splitext(os.path.basename(p))[0]))
+
 
 def get_video_fps(video_path: str) -> float:
-    """Extract the FPS of a video file using ffprobe."""
-    cmd = [
-        "ffprobe", "-v", "error",
-        "-select_streams", "v:0",
-        "-show_entries", "stream=r_frame_rate",
-        "-of", "csv=p=0",
-        video_path,
-    ]
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    """Return the frame rate of the first video stream of *video_path*."""
+    result = subprocess.run(
+        [
+            "ffprobe", "-v", "error",
+            "-select_streams", "v:0",
+            "-show_entries", "stream=r_frame_rate",
+            "-of", "csv=p=0",
+            video_path,
+        ],
+        capture_output=True,
+        text=True,
+    )
     if result.returncode != 0:
-        raise RuntimeError(f"ffprobe failed: {result.stderr}")
-
+        raise RuntimeError(f"ffprobe failed: {result.stderr.strip()}")
     rate_str = result.stdout.strip()
     if "/" in rate_str:
-        num, den = rate_str.split("/")
-        fps = float(num) / float(den)
-    else:
-        fps = float(rate_str)
-    return fps
+        num, den = rate_str.split("/", 1)
+        return float(num) / float(den)
+    return float(rate_str)
 
 
 def detect_gpu_vram_gb() -> float:
-    """Return the total VRAM of the first GPU in GB, or 0.0 if no GPU."""
+    """Return total VRAM of the first CUDA device in GB, or 0.0 if unavailable."""
     if not torch.cuda.is_available():
         return 0.0
     return torch.cuda.get_device_properties(0).total_mem / (1024 ** 3)
 
 
 def auto_select_profile() -> HardwareProfile:
-    """Automatically pick a HardwareProfile based on detected GPU VRAM."""
+    """Select a HardwareProfile automatically based on detected GPU VRAM."""
     vram = detect_gpu_vram_gb()
-    if vram == 0.0:
-        return LOW_END_PROFILE
     if vram < 6.0:
         return LOW_END_PROFILE
     if vram <= 12.0:
@@ -542,91 +586,124 @@ def auto_select_profile() -> HardwareProfile:
     return HIGH_END_PROFILE
 
 
-# ====================================================================== #
-#  MAIN — CLI entry point
-# ====================================================================== #
+# ── CLI ───────────────────────────────────────────────────────────────────── #
 
-if __name__ == "__main__":
-    import sys
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="censorship_pipeline",
+        description="VRAM-Adaptive Video Censorship Pipeline using SAM 3.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    parser.add_argument("input", help="Path to the input video file.")
+    parser.add_argument(
+        "prompts",
+        nargs="?",
+        default="face, license plate",
+        help="Comma-separated text prompts describing what to censor.",
+    )
+    parser.add_argument(
+        "output",
+        nargs="?",
+        default="censored_output.mp4",
+        help="Output file path (must be within the current working directory).",
+    )
+    parser.add_argument(
+        "--profile",
+        choices=["auto", "low", "mid", "high"],
+        default="auto",
+        help="Hardware profile.",
+    )
+    parser.add_argument(
+        "--censorship-type",
+        choices=sorted(_VALID_CENSORSHIP_TYPES),
+        default="gaussian_blur",
+        dest="censorship_type",
+        help="Visual censorship effect.",
+    )
+    parser.add_argument(
+        "--intensity",
+        type=int,
+        default=25,
+        metavar="N",
+        help="Effect intensity (kernel size for blur; pixel block size for pixelate).",
+    )
+    return parser
 
-    INPUT_VIDEO = sys.argv[1] if len(sys.argv) > 1 else "test_video.mp4"
-    TEXT_PROMPTS_RAW = sys.argv[2] if len(sys.argv) > 2 else "face, license plate"
-    OUTPUT_VIDEO = sys.argv[3] if len(sys.argv) > 3 else "censored_output.mp4"
-    PROFILE_KEY = sys.argv[4] if len(sys.argv) > 4 else "auto"
 
-    text_prompts = [p.strip() for p in TEXT_PROMPTS_RAW.split(",") if p.strip()]
+def _validate_output_path(path: str) -> str:
+    """Resolve *path* and ensure it stays within the current working directory.
 
-    if not os.path.isfile(INPUT_VIDEO):
-        print(f"[ERROR] Input video not found: {INPUT_VIDEO}")
+    This prevents CLI users from writing to arbitrary filesystem locations
+    (e.g. /etc/cron.d/backdoor) by accident or malicious intent.
+    """
+    cwd = os.path.realpath(os.getcwd())
+    resolved = os.path.realpath(os.path.abspath(path))
+    if not (resolved == cwd or resolved.startswith(cwd + os.sep)):
+        raise SystemExit(
+            f"[ERROR] Output path must be within the current directory.\n"
+            f"  Received : {path!r}\n"
+            f"  Resolved : {resolved!r}\n"
+            f"  Allowed  : {cwd!r}"
+        )
+    return resolved
+
+
+def main(argv: Optional[list[str]] = None) -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)-8s] %(name)s — %(message)s",
+        datefmt="%H:%M:%S",
+    )
+
+    args = _build_arg_parser().parse_args(sys.argv[1:] if argv is None else argv)
+
+    if not os.path.isfile(args.input):
+        _log.error("Input video not found: %r", args.input)
         sys.exit(1)
 
-    if PROFILE_KEY == "auto":
-        profile = auto_select_profile()
-    else:
-        profile = HARDWARE_PROFILES.get(PROFILE_KEY, MID_RANGE_PROFILE)
+    output_path = _validate_output_path(args.output)
+    text_prompts = [p.strip() for p in args.prompts.split(",") if p.strip()]
+    if not text_prompts:
+        _log.error("No valid prompts provided.")
+        sys.exit(1)
 
+    profile = auto_select_profile() if args.profile == "auto" else HARDWARE_PROFILES[args.profile]
     vram = detect_gpu_vram_gb()
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
-    print("=" * 60)
-    print("  SAM 3 Video Censorship Pipeline (VRAM-Adaptive)")
-    print("=" * 60)
-    print(f"  Input video : {INPUT_VIDEO}")
-    print(f"  Prompts     : {text_prompts}")
-    print(f"  Device      : {device}")
-    print(f"  VRAM        : {vram:.1f} GB")
-    print(f"  Profile     : {profile.label}")
-    print(f"  Dtype       : {profile.dtype}")
-    print(f"  Max res     : {profile.max_resolution or 'native'}")
-    print(f"  Aggressive GC: {profile.aggressive_garbage_collection}")
-    print(f"  Output      : {OUTPUT_VIDEO}")
-    print("=" * 60)
+    _log.info("=" * 58)
+    _log.info("  SAM 3 Video Censorship Pipeline (VRAM-Adaptive)")
+    _log.info("=" * 58)
+    _log.info("  Input   : %s", args.input)
+    _log.info("  Prompts : %s", text_prompts)
+    _log.info("  Output  : %s", output_path)
+    _log.info("  Device  : %s  |  VRAM: %.1f GB  |  Profile: %s", device, vram, profile.label)
+    _log.info("=" * 58)
 
-    fps = get_video_fps(INPUT_VIDEO)
-    print(f"\n[Main] Detected FPS: {fps:.2f}")
+    fps = get_video_fps(args.input)
+    _log.info("Detected FPS: %.2f", fps)
 
-    pipeline = VideoCensorshipPipeline(
+    with VideoCensorshipPipeline(
         sam3_checkpoint=None,
         device=device,
         hardware_profile=profile,
-    )
-
-    tmp_dirs: list[str] = []
-
-    try:
-        audio_path, frame_dir = pipeline.extract_audio_and_frames(INPUT_VIDEO)
-        tmp_dirs.append(os.path.dirname(audio_path))
-
+    ) as pipeline:
+        audio_path, frame_dir = pipeline.extract_audio_and_frames(args.input)
         processed_dir = pipeline.process_video(
             frame_dir=frame_dir,
             text_prompts=text_prompts,
-            intensity=25,
-            censorship_type="gaussian_blur",
+            intensity=args.intensity,
+            censorship_type=args.censorship_type,
         )
-        tmp_dirs.append(processed_dir)
-
         pipeline.assemble_final_video(
             processed_frame_dir=processed_dir,
             audio_path=audio_path,
-            output_path=OUTPUT_VIDEO,
+            output_path=output_path,
             fps=fps,
         )
 
-        print(f"\n[Main] DONE — Censored video saved to: {OUTPUT_VIDEO}")
+    _log.info("DONE — censored video: %s", output_path)
 
-    except Exception as e:
-        print(f"\n[Main] FATAL ERROR: {e}")
-        import traceback
-        traceback.print_exc()
-        sys.exit(1)
 
-    finally:
-        for d in tmp_dirs:
-            if os.path.exists(d):
-                shutil.rmtree(d, ignore_errors=True)
-                print(f"[Main] Cleaned up temp dir: {d}")
-
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-            gc.collect()
-            print("[Main] CUDA cache cleared.")
+if __name__ == "__main__":
+    main()
